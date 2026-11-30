@@ -19,7 +19,8 @@ because recorded data never goes into git. `dataset.py` owns its layout:
 ```
 vespr_dataset/
   manifest.csv          one row per extracted frame
-  clips.csv             one row per extracted clip: name, domain, size, MD5, branch, range kept
+  clips.csv             one row per extracted clip: name, domain, size, MD5, branch, range kept,
+                        seconds skipped at each end
   splits.csv            one row per clip: train, val, hold or test
   images/<frame_id>.png left IR, 8-bit, lossless
   labels/<frame_id>.txt YOLO segmentation polygons; present only once labeled
@@ -28,9 +29,10 @@ vespr_dataset/
 ```
 
 Splits are by clip, never by frame. Clips of the same branch are near-copies too, so every clip of
-a branch gets the same split. The branch is the `group` column of `clips.csv`, taken from the site
-and branch fields the recorder saved in the clip's `.json` (for example `park/7`). A clip with no
-branch is a group of one.
+a branch gets the same split. The branch is the `group` column of `clips.csv`, taken from the
+branch field the recorder saved in the clip's `.json` (for example `big oak`). Clips from before
+2026-10-29 also have a site field, and their group is both (`park/7`). A clip with no branch is a
+group of one.
 
 A new clip joins the split its branch already has, whatever it is. A new branch, or a clip with
 no branch, goes to `train` or `val` (about 80/20, by a hash of the branch, or of the clip's name
@@ -68,21 +70,23 @@ python -m perch_perception.training.extract_frames --domain indoor FOLDER \
     --hold 2026-10-19_14-03-22
 ```
 
-Every `.bag` in the folder is replayed, and every 10th frame (`--every`), starting with the
-first, is saved as `images/<clip>_<frame_index>.png`: the left IR image, 8-bit, lossless. The
-clip's name is the `.bag` file's name. Frames come from the `.bag` only, never the `.mp4`
-preview. `--domain` is required and applies to every clip in the folder, so keep indoor and
-outdoor clips in separate folders.
+Every `.bag` in the folder is replayed, and every 10th frame (`--every`), starting with the first,
+is saved as `images/<clip>_<frame_index>.png`: the left IR image, 8-bit, lossless. The clip's name
+is the `.bag` file's name. Frames come from the `.bag` only, never the `.mp4` preview. The first
+and last second of every clip are left out (`--skip-ends`, see below). `--domain` is required and
+applies to every clip in the folder, so keep indoor and outdoor clips in separate folders.
 
 The recorder saves a `.json` of details next to each `.bag`, and extraction reads it:
 
 - A clip marked bad is skipped and listed (`skipped 2 clips marked bad: ...`). It is never
   extracted while it stays marked. A clip marked bad after it was extracted keeps its frames in
   the dataset, with a warning: nothing removes them by itself.
-- Its site and branch go into `clips.csv` as the clip's branch: trimmed, spaces squeezed and lower
-  case, so `Park ` and `park` are the same site. A branch without a site is the branch alone; a
-  site without a branch is no branch. The branch is read once, when the clip is first extracted:
-  to change it later, edit `group` in `clips.csv`.
+- Its branch goes into `clips.csv`: trimmed, spaces squeezed and lower case, so `Big Oak ` and
+  `big oak` are the same branch. Give every branch of a domain its own name: two branches with one
+  name count as one. Clips from before 2026-10-29 also have a site, which goes before the branch
+  (`park/7`), so `park/7` and a newer `7` count as different branches; a site without a branch is
+  no branch. The branch is read once, when the clip is first extracted: to change it later, edit
+  `group` in `clips.csv`.
 - A clip whose `.json` says the other domain is refused, so an indoor clip in the outdoor folder
   is caught.
 - A clip trimmed with `data_collection.trim` has `"keep": [start, end]` in its `.json`. Only its
@@ -95,6 +99,14 @@ The recorder saves a `.json` of details next to each `.bag`, and extraction read
 - A `.json` that is not valid JSON stops the command with an error naming the file.
 
 Clips recorded before the recorder wrote a `.json` have no branch and are never skipped.
+
+**The ends of each clip are left out**, 1 second at each by default, because they show the camera
+being started and stopped. `--skip-ends SECONDS` changes it, and `--skip-ends 0` keeps everything.
+Times are the camera's timestamps, from the clip's first and last frames, so nothing is cut out of
+the `.bag`. A clip with a range to `keep` must pass both rules: `[0, 12.5]` of a 13 s clip gives the
+frames from 1 s to 12 s. A clip with no frame left, such as one shorter than 2 s, is not added, with
+a warning, and the next run tries it again. The seconds skipped go into `clips.csv` (`skip_ends`). A
+clip extracted earlier with a different value keeps the frames it has, with a warning.
 
 Run it again on the same folder whenever new clips arrive. A clip already extracted is skipped
 when its MD5 matches; one with the same name but different content is refused, because two

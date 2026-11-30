@@ -4,14 +4,16 @@
 
 Every .bag in the folder whose clip is not in the dataset yet is replayed, and every Nth frame
 (default 10, about 3 frames per second at 30 fps) is saved as a lossless 8-bit PNG of the left
-infrared image. Clips already extracted are skipped, so the same folder can be run again as more
-clips arrive. At the end, the frames not yet in a batch are zipped into to_label/batch_<nnn>.zip,
-ready to upload to the labeling tool.
+infrared image. The first and last second of each clip (--skip-ends) are left out. Clips already
+extracted are skipped, so the same folder can be run again as more clips arrive. At the end, the
+frames not yet in a batch are zipped into to_label/batch_<nnn>.zip, ready to upload to the
+labeling tool.
 
 The recorder saves a .json next to each .bag. A clip it marks bad is not extracted, and the
-branch it names (its site and branch fields) goes into clips.csv, so every clip of a branch
-gets the same split. A clip trimmed with data_collection.trim has "keep": [start, end] in its
-.json, and only its frames in that range are extracted.
+branch it names goes into clips.csv, so every clip of a branch gets the same split. The branch is
+its branch field, after its site field if it has one, as clips from before 2026-10-29 do. A clip
+trimmed with data_collection.trim has "keep": [start, end] in its .json, and only its frames in
+that range are extracted.
 
 pyrealsense2 is imported only when a real .bag is opened, so this module imports without it.
 """
@@ -21,6 +23,7 @@ import json
 import math
 import sys
 import zipfile
+from collections import deque
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -41,6 +44,10 @@ from perch_perception.training.dataset import (
 )
 
 
+DEFAULT_SKIP_ENDS = 1.0  # seconds the command leaves out at each end of every clip
+TIME_SLACK = 1e-6  # seconds; 5.1 - 5.0 is 0.0999... in floating point, which must count as 0.1
+
+
 @dataclass
 class ExtractSummary:
     """What one extract_folder run did."""
@@ -52,7 +59,8 @@ class ExtractSummary:
     bad: list  # clip names marked bad in their .json, so not extracted
     bad_extracted: list  # clip names marked bad, but extracted before they were marked
     keep_changed: list  # clip names whose range to keep changed after they were extracted
-    no_frames: list  # clip names whose range to keep gave no frame, so they were not added
+    no_frames: list  # clip names that gave no frame, so they were not added
+    skip_ends_changed: list  # clip names extracted earlier with a different skip_ends
 
 
 def open_bag_source(path):
@@ -108,9 +116,10 @@ def format_keep(keep):
 def branch_group(details):
     """Return the branch a clip shows, as clips.csv stores it: 'site/branch', or '' for none.
 
-    Without a site it is the branch alone, and without a branch it is '' whatever the site,
-    because a site holds many branches. Spaces are trimmed and squeezed and letters made lower
-    case, so 'Park ' typed once and 'park' typed later are the same branch.
+    Only clips from before 2026-10-29 have a site; the recorder no longer writes one. Without a
+    site it is the branch alone, and without a branch it is '' whatever the site, because a site
+    holds many branches. Spaces are trimmed and squeezed and letters made lower case, so 'Oak 7 '
+    typed once and 'oak 7' typed later are the same branch.
     """
     site, branch = (' '.join((details.get(field) or '').split()).lower()
                     for field in ('site', 'branch'))
@@ -119,38 +128,49 @@ def branch_group(details):
     return f'{site}/{branch}' if site else branch
 
 
-def extract_clip(dataset, frames, clip, domain, every, keep=None):
+def extract_clip(dataset, frames, clip, domain, every, keep=None, skip_ends=0.0):
     """Save every Nth frame of a clip as a PNG and return their FrameRows, not yet batched.
 
     Frames are counted from 0 in the order they arrive, and a frame is kept when its index is a
     multiple of every, so the clip's first frame is kept unless a range leaves it out. keep,
     [start, end] in seconds from the clip's first frame, keeps only the frames in that range,
-    ends included, and reading stops after its end. Nothing is written to the CSV files.
+    ends included, and reading stops soon after its end. skip_ends leaves out the frames less than
+    that many seconds from the clip's first or last frame; a frame must pass both rules. Nothing
+    is written to the CSV files.
     """
     dataset.images_dir.mkdir(parents=True, exist_ok=True)
     rows = []
     first_timestamp = None
+    # Where the clip ends is only known once it has been read, so a frame waits here until one
+    # at least skip_ends later proves it is not in the last skip_ends seconds. Frames still
+    # waiting when the clip ends are in them, and are dropped.
+    waiting = deque()  # (index, frame), oldest first
     for index, frame in enumerate(frames):
         if first_timestamp is None:
             first_timestamp = frame.timestamp
-        if keep is not None:
-            since_start = frame.timestamp - first_timestamp
-            # A microsecond of slack, because 5.1 - 5.0 is 0.0999... in floating point.
-            if since_start > keep[1] + 1e-6:
-                break
-            if since_start < keep[0] - 1e-6:
-                continue
-        # Counted from the clip's first frame, not the range's, so frame ids stay the same
-        # whatever range is kept.
-        if index % every != 0:
-            continue
-        name = frame_id(clip, index)
-        path = dataset.image_path(name)
-        # PNG is lossless, and a 2-D uint8 image is written as 8-bit grayscale.
-        if not cv2.imwrite(str(path), frame.image):
-            raise DatasetError(f'could not write {path}')
-        rows.append(FrameRow(name, clip, domain, index, frame.timestamp, ''))
+        since_start = frame.timestamp - first_timestamp
+        past_range = keep is not None and since_start > keep[1] + TIME_SLACK
+        before_range = keep is not None and since_start < keep[0] - TIME_SLACK
+        # index is counted from the clip's first frame, not the range's, so frame ids stay the
+        # same whatever is left out.
+        if (index % every == 0 and not past_range and not before_range
+                and since_start >= skip_ends - TIME_SLACK):
+            waiting.append((index, frame))
+        while waiting and frame.timestamp - waiting[0][1].timestamp >= skip_ends - TIME_SLACK:
+            rows.append(_save_frame(dataset, clip, domain, *waiting.popleft()))
+        if past_range and not waiting:
+            break
     return rows
+
+
+def _save_frame(dataset, clip, domain, index, frame):
+    """Save one frame's image as a PNG and return its FrameRow, not yet batched."""
+    name = frame_id(clip, index)
+    path = dataset.image_path(name)
+    # PNG is lossless, and a 2-D uint8 image is written as 8-bit grayscale.
+    if not cv2.imwrite(str(path), frame.image):
+        raise DatasetError(f'could not write {path}')
+    return FrameRow(name, clip, domain, index, frame.timestamp, '')
 
 
 def _batch_number(batch):
@@ -190,14 +210,16 @@ def pack_batches(dataset, batch_size=100):
     return paths
 
 
-def extract_folder(dataset, folder, domain, every=10, hold=(), batch_size=100, open_bag=None):
+def extract_folder(dataset, folder, domain, every=10, hold=(), batch_size=100, open_bag=None,
+                   skip_ends=0.0):
     """Extract every new .bag clip in a folder, then pack the new frames into batches.
 
     The clip name is the .bag file's name without .bag. A clip marked bad in its .json is
     skipped. A clip already in clips.csv with the same MD5 is skipped; one with the same name but
     a different MD5 is refused, and so is one whose .json names the other domain. Clips named in
     hold are written to splits.csv as hold; each must be a new clip in the folder, not marked
-    bad, and its branch must have no other split already.
+    bad, and its branch must have no other split already. skip_ends is the seconds to leave out at
+    each end of every new clip: nothing here, DEFAULT_SKIP_ENDS from the command line.
 
     Every check runs before anything is extracted. Then each clip's rows are written only after
     the clip has been read to the end, so a clip that fails partway leaves no rows and the next
@@ -211,6 +233,8 @@ def extract_folder(dataset, folder, domain, every=10, hold=(), batch_size=100, o
         raise DatasetError(f'domain {domain!r} is not one of {", ".join(DOMAINS)}')
     if every < 1 or batch_size < 1:
         raise DatasetError('every and batch_size must be at least 1')
+    if not (math.isfinite(skip_ends) and skip_ends >= 0):
+        raise DatasetError(f'skip_ends must be 0 seconds or more, not {skip_ends:g}')
     if not folder.is_dir():
         raise DatasetError(f'{folder} is not a folder')
     check_splits(dataset)
@@ -224,6 +248,7 @@ def extract_folder(dataset, folder, domain, every=10, hold=(), batch_size=100, o
     bad_extracted = []
     keep_changed = []
     no_frames = []
+    skip_ends_changed = []
     for path in sorted(folder.glob('*.bag')):
         clip = path.stem
         details = read_details(path)
@@ -239,13 +264,16 @@ def extract_folder(dataset, folder, domain, every=10, hold=(), batch_size=100, o
         keep = details.get('keep')
         if clip not in known:
             new_clips.append((clip, path, ClipRow(clip, domain, path.stat().st_size, md5,
-                                                  branch_group(details), format_keep(keep))))
+                                                  branch_group(details), format_keep(keep),
+                                                  skip_ends)))
             if keep is not None:
                 keeps[clip] = keep
         elif known[clip].md5 == md5:
             skipped.append(clip)
             if format_keep(keep) != known[clip].keep:
                 keep_changed.append(clip)
+            if skip_ends != known[clip].skip_ends:
+                skip_ends_changed.append(clip)
         else:
             raise DatasetError(
                 f'{path.name} has the name of clip {clip}, which was already extracted, but '
@@ -278,7 +306,8 @@ def extract_folder(dataset, folder, domain, every=10, hold=(), batch_size=100, o
         print(f'extracting {path.name}')
         try:
             with open_bag(path) as source:
-                rows = extract_clip(dataset, source, clip, domain, every, keeps.get(clip))
+                rows = extract_clip(dataset, source, clip, domain, every, keeps.get(clip),
+                                    skip_ends)
         except Exception as error:
             raise DatasetError(f'{path.name} could not be read to the end: {error}') from error
 
@@ -286,9 +315,9 @@ def extract_folder(dataset, folder, domain, every=10, hold=(), batch_size=100, o
         # then its hold split, because splits.csv may only name clips that are in clips.csv.
         # Any frames of this clip already in the manifest are dropped first: a crash between
         # writing the frames and the clip leaves them behind, and a retry must not add them twice.
-        if clip in keeps and not rows:
+        if (clip in keeps or skip_ends > 0) and not rows:
             # No row is written, so the clip stays new and is tried again once its range is
-            # widened or --every lowered.
+            # widened, or --every or --skip-ends lowered.
             no_frames.append(clip)
             continue
         kept = [row for row in dataset.read_frames() if row.clip != clip]
@@ -303,7 +332,7 @@ def extract_folder(dataset, folder, domain, every=10, hold=(), batch_size=100, o
     batches = pack_batches(dataset, batch_size)
     extracted = [clip for clip in new_names if clip not in no_frames]
     return ExtractSummary(extracted, skipped, frame_count, batches, bad, bad_extracted,
-                          keep_changed, no_frames)
+                          keep_changed, no_frames, skip_ends_changed)
 
 
 def parse_args(argv=None):
@@ -315,6 +344,9 @@ def parse_args(argv=None):
                         help=f'dataset folder (default {DEFAULT_DATASET})')
     parser.add_argument('--every', type=int, default=10,
                         help='keep every Nth frame (default 10)')
+    parser.add_argument('--skip-ends', type=float, default=DEFAULT_SKIP_ENDS, metavar='SECONDS',
+                        help='leave out this much of each end of every clip '
+                             f'(default {DEFAULT_SKIP_ENDS:g}; 0 for nothing)')
     parser.add_argument('--hold', action='append', default=[], metavar='CLIP',
                         help='mark this new clip hold in splits.csv; repeat for more clips')
     parser.add_argument('--batch-size', type=int, default=100,
@@ -328,7 +360,7 @@ def main(argv=None, open_bag=None):
     dataset = Dataset(args.dataset)
     try:
         summary = extract_folder(dataset, args.folder, args.domain, args.every, args.hold,
-                                 args.batch_size, open_bag)
+                                 args.batch_size, open_bag, args.skip_ends)
     except DatasetError as error:
         print(f'error: {error}', file=sys.stderr)
         return 1
@@ -342,12 +374,18 @@ def main(argv=None, open_bag=None):
         print(f'warning: {clip} is marked bad, but it was extracted before it was marked, so its '
               'frames are still in the dataset. Nothing removes them by itself.')
     for clip in summary.no_frames:
-        print(f'warning: {clip} gave no frames: its range to keep is shorter than one frame in '
-              f'{args.every}. Widen the range with trim, or lower --every.')
+        print(f'warning: {clip} gave no frames, so it was not added: what is left of it after '
+              f'leaving out {args.skip_ends:g} s at each end, and everything outside its range to '
+              f'keep if it has one, holds no frame that is one in {args.every}. Widen the range '
+              'with trim, or lower --skip-ends or --every.')
     for clip in summary.keep_changed:
         print(f'warning: the range to keep of {clip} changed after it was extracted, so its '
               'frames in the dataset are still those of the old range. Nothing changes them by '
               'itself.')
+    if summary.skip_ends_changed:
+        print(f'warning: {len(summary.skip_ends_changed)} clips were extracted earlier with a '
+              f'--skip-ends other than {args.skip_ends:g}, and keep the frames they have: '
+              f'{", ".join(summary.skip_ends_changed)}')
     for path in summary.batches:
         print(f'to label: {path}')
     return 0

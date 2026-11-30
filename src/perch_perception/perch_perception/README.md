@@ -280,7 +280,7 @@ The details file:
 | `keep` | Only present once `trim` has set it: `[start, end]`, the seconds of the clip to extract (see Keeping part of a clip) |
 
 The fields carry over from clip to clip, so they are typed once per branch. `extract_frames`
-uses `site` and `branch` to keep every clip of a branch in one split (see the training README),
+uses `branch` (and `site`, in older clips) to keep every clip of a branch in one split (see the training README),
 so type a new branch name for each branch.
 
 **Marked bad until it ends.** The `.json` is first written with `bad` set to `true` and `error`
@@ -349,7 +349,7 @@ tunnel.
 | `GET /` | The page |
 | `GET /status` | JSON: `state`, `clip`, `seconds`, `last_clip`, `last_bad`, `details` (the fields kept for the next clip), `error`, `folder` |
 | `GET /stream` | The live view as MJPEG: one HTTP response that never ends, carrying one JPEG after another |
-| `POST /start` | Ask for a recording; replies with the status. A JSON body of fields, such as `{"site": "park", "branch": "7"}`, replaces the kept fields (a missing field becomes empty); no body keeps them. An unknown field, or one that is not text, gets `400` and starts nothing. |
+| `POST /start` | Ask for a recording; replies with the status. A JSON body of fields, such as `{"branch": "7", "light": "dim"}`, replaces the kept fields (a missing field becomes empty); no body keeps them. An unknown field, or one that is not text, gets `400` and starts nothing. |
 | `POST /stop` | Ask for the recording to end; replies with the status. Any body is ignored, so stopping always works. |
 | `POST /bad` | `{"bad": true}` or `{"bad": false}`: mark the last clip bad or not; replies with the status. `400` for any other body; `409` before any clip, while a clip is recording, or when the last clip's `.bag` is gone; `500` if the `.json` cannot be written. |
 

@@ -36,8 +36,8 @@ HELD_OUT_SPLITS = ('hold', 'test')  # never trained on, tuned with or scored dur
 CLASS_NAMES = {0: 'branch'}
 DEFAULT_DATASET = Path('~/vespr_dataset')
 SPLITS_HEADER = ('clip', 'split')  # the columns of splits.csv
-# The columns clips.csv must have. group and keep came later, so a clips.csv without them still
-# reads.
+# The columns clips.csv must have. group, keep and skip_ends came later, so a clips.csv without
+# them still reads.
 CLIPS_REQUIRED = ('clip', 'domain', 'size', 'md5')
 
 
@@ -71,6 +71,7 @@ class ClipRow:
     md5: str  # of the .bag, lowercase hex
     group: str = ''  # the branch it shows, such as 'park/7', from its .json; '' for none
     keep: str = ''  # the seconds extracted, such as '0-12.5', from its .json; '' for all
+    skip_ends: float = 0.0  # seconds skipped at each end of the clip when it was extracted
 
 
 def frame_id(clip, frame_index):
@@ -187,7 +188,8 @@ def _frame_row(row):
 def _clip_row(row):
     """Return one row of clips.csv, a dict keyed by column, as a ClipRow."""
     return ClipRow(row['clip'], row['domain'], int(row['size']), row['md5'],
-                   row.get('group') or '', row.get('keep') or '')
+                   row.get('group') or '', row.get('keep') or '',
+                   float(row.get('skip_ends') or 0.0))
 
 
 class Dataset:

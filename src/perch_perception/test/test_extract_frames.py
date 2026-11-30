@@ -411,6 +411,111 @@ def test_a_range_changed_after_extraction_is_reported(tmp_path, capsys):
     assert dataset.read_clips()[0].keep == '0-12.5'
 
 
+def test_frames_near_either_end_of_the_clip_are_left_out(tmp_path):
+    # 91 frames at 30 fps run from 0 to 3 s, whatever the camera's clock says. Frames exactly
+    # 1 s from an end are kept.
+    dataset = Dataset(tmp_path / 'dataset')
+
+    rows = extract_clip(dataset, ListSource(frames_from(1234.5, 91)), 'a', 'indoor', every=10,
+                        skip_ends=1.0)
+
+    assert [row.frame_index for row in rows] == [30, 40, 50, 60]
+    # No PNG is left behind for a frame that was held back and then dropped.
+    assert sorted(path.name for path in dataset.images_dir.iterdir()) == [
+        f'a_{index:06d}.png' for index in (30, 40, 50, 60)]
+    image = cv2.imread(str(dataset.image_path(frame_id('a', 40))), cv2.IMREAD_UNCHANGED)
+    assert (image == 40).all()
+
+
+@pytest.mark.parametrize('keep, kept', [
+    ([0, 2.9], [30, 40, 50, 60]),  # the range ends inside the last second, which still goes
+    ([0, 1.5], [30, 40]),  # the range ends first
+    ([1.5, 3], [50, 60]),  # the range starts last
+])
+def test_a_frame_must_pass_both_the_range_and_the_ends(tmp_path, keep, kept):
+    dataset = Dataset(tmp_path / 'dataset')
+
+    rows = extract_clip(dataset, ListSource(numbered_frames(91)), 'a', 'indoor', every=10,
+                        keep=keep, skip_ends=1.0)
+
+    assert [row.frame_index for row in rows] == kept
+
+
+def test_the_end_of_a_clip_is_its_last_frame_not_its_last_sampled_frame(tmp_path):
+    # 96 frames end at 95/30 s, so frame 60 is 35/30 s from the end and frame 70 is 25/30 s.
+    dataset = Dataset(tmp_path / 'dataset')
+
+    rows = extract_clip(dataset, ListSource(numbered_frames(96)), 'a', 'indoor', every=10,
+                        skip_ends=1.0)
+
+    assert rows[-1].frame_index == 60
+
+
+def test_the_command_skips_a_second_at_each_end_by_default(tmp_path):
+    folder = tmp_path / 'bags'
+    write_bag(folder, 'a')
+    dataset = Dataset(tmp_path / 'dataset')
+
+    main([str(folder), '--domain', 'indoor', '--dataset', str(dataset.root)],
+         open_bag=open_fake_bags({'a': 91}))
+
+    assert [row.frame_index for row in dataset.read_frames()] == [30, 40, 50, 60]
+    assert dataset.read_clips()[0].skip_ends == 1.0
+
+
+def test_skip_ends_0_keeps_the_whole_clip(tmp_path):
+    folder = tmp_path / 'bags'
+    write_bag(folder, 'a')
+    dataset = Dataset(tmp_path / 'dataset')
+
+    main([str(folder), '--domain', 'indoor', '--dataset', str(dataset.root), '--skip-ends', '0'],
+         open_bag=open_fake_bags({'a': 25}))
+
+    assert [row.frame_index for row in dataset.read_frames()] == [0, 10, 20]
+
+
+def test_a_clip_too_short_for_its_ends_is_not_added_and_is_tried_again(tmp_path, capsys):
+    folder = tmp_path / 'bags'
+    write_bag(folder, 'a')
+    dataset = Dataset(tmp_path / 'dataset')
+    open_bag = open_fake_bags({'a': 45})  # 1.5 s
+    command = [str(folder), '--domain', 'indoor', '--dataset', str(dataset.root)]
+
+    main(command, open_bag=open_bag)
+
+    assert 'warning: a gave no frames' in capsys.readouterr().out
+    assert dataset.read_clips() == []
+    assert dataset.read_frames() == []
+    main([*command, '--skip-ends', '0.5'], open_bag=open_bag)
+    assert [row.frame_index for row in dataset.read_frames()] == [20]
+
+
+def test_a_changed_skip_ends_is_reported_for_clips_already_extracted(tmp_path, capsys):
+    folder = tmp_path / 'bags'
+    write_bag(folder, 'a')
+    dataset = Dataset(tmp_path / 'dataset')
+    command = [str(folder), '--domain', 'indoor', '--dataset', str(dataset.root)]
+    main(command, open_bag=open_fake_bags({'a': 91}))
+    main(command)
+    assert 'warning' not in capsys.readouterr().out
+
+    main([*command, '--skip-ends', '0.5'])
+
+    assert 'warning: 1 clips were extracted earlier with a --skip-ends other than 0.5' in (
+        capsys.readouterr().out)
+    assert dataset.read_clips()[0].skip_ends == 1.0
+
+
+@pytest.mark.parametrize('skip_ends', [-1.0, float('nan'), float('inf')])
+def test_a_skip_ends_that_is_not_0_or_more_seconds_is_refused(tmp_path, skip_ends):
+    folder = tmp_path / 'bags'
+    write_bag(folder, 'a')
+
+    with pytest.raises(DatasetError, match='skip_ends'):
+        extract_folder(Dataset(tmp_path / 'dataset'), folder, 'indoor', skip_ends=skip_ends,
+                       open_bag=open_fake_bags({'a': 25}))
+
+
 def test_a_bag_that_fails_partway_leaves_earlier_clips_and_no_rows_for_itself(tmp_path):
     dataset = Dataset(tmp_path / 'dataset')
     folder = tmp_path / 'bags'
@@ -488,6 +593,23 @@ def test_extracting_the_synthetic_bag_end_to_end(tmp_path):
     assert summary.batches == [dataset.to_label_dir / 'batch_001.zip']
 
 
+def test_the_ends_of_the_synthetic_bag_are_left_out(tmp_path):
+    # A real .bag's timestamps: 40 frames at 30 fps, so frames 9 to 30 are 0.3 s from both ends.
+    pytest.importorskip('pyrealsense2')
+    import synthetic_bag
+
+    dataset = Dataset(tmp_path / 'dataset')
+    folder = tmp_path / 'bags'
+    folder.mkdir()
+    synthetic_bag.write_synthetic_bag(folder / 'synthetic.bag')
+
+    extract_folder(dataset, folder, 'indoor', every=10, skip_ends=0.3)
+
+    assert [row.frame_index for row in dataset.read_frames()] == [10, 20, 30]
+    image = cv2.imread(str(dataset.image_path(frame_id('synthetic', 30))), cv2.IMREAD_UNCHANGED)
+    assert (image == 30).all()  # held back while later frames were read, and still its own
+
+
 def test_the_details_the_recorder_writes_are_read_by_extraction(tmp_path):
     # Pins the .json format the two sides share: the recorder writes it, extraction reads it.
     from datetime import datetime
@@ -506,7 +628,7 @@ def test_the_details_the_recorder_writes_are_read_by_extraction(tmp_path):
     recorder = record.Recorder(open_camera, folder, tmp_path / 'next_clip_id',
                                clock=lambda: datetime(2026, 10, 23, 14, 2, 11), domain='outdoor')
     for branch in ('7', '8'):
-        recorder.start({'site': 'Park', 'branch': branch})
+        recorder.start({'branch': branch})
         recorder.run_session()
     recorder.mark_last_clip_bad(True)
     dataset = Dataset(tmp_path / 'dataset')
@@ -514,6 +636,6 @@ def test_the_details_the_recorder_writes_are_read_by_extraction(tmp_path):
     summary = extract_folder(dataset, folder, 'outdoor',
                              open_bag=lambda path: ListSource(numbered_frames(25)))
 
-    assert summary.extracted == ['0001_2026-10-23T14-02-11']
-    assert summary.bad == ['0002_2026-10-23T14-02-11']
-    assert dataset.read_clips()[0].group == 'park/7'
+    assert summary.extracted == ['0001_2026-10-23T14-02-11_branch-7']
+    assert summary.bad == ['0002_2026-10-23T14-02-11_branch-8']
+    assert dataset.read_clips()[0].group == '7'
