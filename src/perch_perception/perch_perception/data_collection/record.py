@@ -4,12 +4,16 @@
     then open http://localhost:8080
 
 --domain is indoor (the indoor rig) or outdoor (handheld) and picks the clip
-folder, ~/vespr_recordings/indoor or ~/vespr_recordings/outdoor. On macOS,
-run it with sudo. To control a recorder on the Jetson from a Mac, see
-"Recording clips" in the package README.
+folder, ~/vespr_recordings/indoor or ~/vespr_recordings/outdoor. Indoor clips
+are uploaded to Google Drive as soon as each one is saved (see
+auto_upload.py); outdoor clips are not, since there is usually no internet
+there. --upload and --no-upload override that. On macOS,
+run it with sudo. Clips are recorded on a Windows laptop; see "Recording
+clips" in the package README.
 
 The page shows the live left IR image, a Record / Stop button, fields for the
-site, branch, light and notes, and a button to mark the last clip bad. Every
+branch, branch tilt, yaw (the start tape), height, support, camera mount, light and notes,
+and a button to mark the last clip bad. Every
 clip is named by its number and its start time, for example
 0042_2026-10-23T14-02-11, and saved as three files:
 
@@ -48,7 +52,19 @@ import cv2
 from perch_perception.process_source import ProcessSource
 
 DOMAINS = ('indoor', 'outdoor')  # evaluated separately, so their clips are kept apart
-DETAIL_FIELDS = ('site', 'branch', 'light', 'notes')  # typed on the page, kept from clip to clip
+# Typed on the page and kept from clip to clip. branch names the branch or rig setup, which
+# training uses to keep its clips in one split; tilt is the branch's tilt and yaw the tape mark
+# the camera starts from; height is where the camera is relative to the branch, support
+# what holds the branch up, and mount what holds the camera.
+DETAIL_FIELDS = ('branch', 'tilt', 'yaw', 'height', 'support', 'mount', 'light', 'notes')
+# The choices of each dropdown on the page. To add a choice, add it here: the page and the
+# check in clean_details both read these. A field left blank ('') means not set.
+DROPDOWNS = {
+    'height': ('low', 'level', 'high'),
+    'support': ('rope', 'line'),
+    'mount': ('handheld', 'cart', 'misc'),
+    'light': ('dim', 'indoors', 'bright', 'dark'),
+}
 
 PAGE = """<!doctype html>
 <html>
@@ -73,7 +89,7 @@ PAGE = """<!doctype html>
   #status { font-size: 1.6em; }
   #last { font-size: 1.3em; }
   label { margin: 0 0.5em; }
-  input { font-size: 1em; width: 8em; }
+  input, select { font-size: 1em; width: 8em; }
   #notes { width: 16em; }
   #error, #refused { color: #f66; }
 </style>
@@ -84,23 +100,24 @@ PAGE = """<!doctype html>
   <div id="crosshair"><div class="h"></div><div class="v"></div><div class="ring"></div></div>
 </div>
 <div>
-  <label>Site <input id="site"></label>
   <label>Branch <input id="branch"></label>
-  <label>Light <input id="light" list="lights"></label>
+  <label>Branch tilt <input id="tilt"></label>
+  <label>Yaw (start tape) <input id="yaw"></label>
+  <label>Height <select id="height">{height}</select></label>
+  <label>Support <select id="support">{support}</select></label>
+  <label>Camera <select id="mount">{mount}</select></label>
+  <label>Light <select id="light">{light}</select></label>
   <label>Notes <input id="notes"></label>
-  <datalist id="lights">
-    <option>sun</option><option>overcast</option><option>dusk</option>
-    <option>backlit</option><option>indoor lights</option>
-  </datalist>
 </div>
 <div><button id="button">Record</button></div>
 <div id="status">Connecting...</div>
 <div id="last"></div>
 <div><button id="bad" hidden>Mark bad</button></div>
+<div id="upload"></div>
 <div id="error"></div>
 <div id="refused"></div>
 <script>
-const FIELDS = ['site', 'branch', 'light', 'notes'];
+const FIELDS = ['branch', 'tilt', 'yaw', 'height', 'support', 'mount', 'light', 'notes'];
 const view = document.getElementById('view');
 const button = document.getElementById('button');
 const bad = document.getElementById('bad');
@@ -138,6 +155,7 @@ function show(status) {
   if (status.last_clip) {
     bad.textContent = (status.last_bad ? 'Unmark ' : 'Mark ') + number(status.last_clip) + ' bad';
   }
+  document.getElementById('upload').textContent = status.upload || '';
   document.getElementById('error').textContent = status.error || '';
   // Fill the fields once, from what the recorder kept, so reloading the page keeps them.
   if (!filled) {
@@ -194,13 +212,38 @@ class CannotMark(ValueError):
     """The last clip cannot be marked now: there is none yet, a clip is recording, or it is gone."""
 
 
-def clip_name(number, now):
-    """Name a clip by its number and start time, for example 0042_2026-10-10T14-32-05.
+# The page's fields that go into a clip's name, in this order. Notes are left out: they are
+# sentences, and the .json keeps them.
+NAME_FIELDS = ('branch', 'tilt', 'yaw', 'height', 'support', 'mount', 'light')
+NAME_VALUE_LENGTH = 20  # longer typed values are cut, to keep paths short on Windows
 
-    The number comes first, padded to 4 digits, so clips sort by number. Colons are left out of
-    the time so the name is valid on every file system.
+
+def name_part(value):
+    """Return value made safe for a file name: runs of anything but letters, digits, '.' and
+    '+' become one '-', with no '-' at the ends, cut to NAME_VALUE_LENGTH characters.
+
+    A negative number keeps its sign, so a yaw of -30 is named yaw--30, not yaw-30.
     """
-    return f'{number:04d}_{now:%Y-%m-%dT%H-%M-%S}'
+    sign = '-' if re.match(r'\s*-\s*\d', value) else ''
+    part = re.sub(r'[^A-Za-z0-9.+]+', '-', value).strip('-')
+    return sign + part[:NAME_VALUE_LENGTH - len(sign)].strip('-')
+
+
+def clip_name(number, now, details=None):
+    """Name a clip by its number, start time and settings, for example
+    0042_2026-10-10T14-32-05_branch-rig-pos1_height-level_mount-cart_light-dim.
+
+    The number comes first, padded to 4 digits, so clips sort by number; the clip number is
+    still everything before the first '_'. Colons are left out of the time so the name is valid
+    on every file system. Each field of NAME_FIELDS that is filled in follows as field-value,
+    so a search for mount-cart finds every clip shot from the cart. Blank fields are left out.
+    """
+    name = f'{number:04d}_{now:%Y-%m-%dT%H-%M-%S}'
+    for field in NAME_FIELDS:
+        part = name_part((details or {}).get(field, ''))
+        if part:
+            name += f'_{field}-{part}'
+    return name
 
 
 def default_folder():
@@ -270,7 +313,8 @@ def take_clip_number(path):
 def clean_details(details):
     """Return the page's fields, {field: text}, with spaces trimmed and missing fields ''.
 
-    Raises ValueError naming the field for one that is not in DETAIL_FIELDS or not text.
+    Raises ValueError naming the field for one that is not in DETAIL_FIELDS or not text, and
+    for a dropdown field whose value is not one of its choices in DROPDOWNS.
     """
     if not isinstance(details, dict):
         raise ValueError('the details must be a JSON object of text fields')
@@ -279,7 +323,26 @@ def clean_details(details):
             raise ValueError(f'{field!r} is not a detail field: {", ".join(DETAIL_FIELDS)}')
         if not isinstance(value, str):
             raise ValueError(f'the detail {field!r} must be text')
-    return {field: details.get(field, '').strip() for field in DETAIL_FIELDS}
+    cleaned = {field: details.get(field, '').strip() for field in DETAIL_FIELDS}
+    for field, choices in DROPDOWNS.items():
+        if cleaned[field] not in ('',) + choices:
+            raise ValueError(
+                f'{field} must be one of {", ".join(choices)}, not {cleaned[field]!r}')
+    return cleaned
+
+
+def page_html():
+    """Return the page with each dropdown's choices from DROPDOWNS filled in.
+
+    Every dropdown starts with a blank choice, for not set. str.replace is used rather than
+    str.format, because the page's script and style are full of braces.
+    """
+    page = PAGE
+    for field, choices in DROPDOWNS.items():
+        options = '<option value=""></option>' + ''.join(
+            f'<option>{choice}</option>' for choice in choices)
+        page = page.replace('{' + field + '}', options)
+    return page
 
 
 def write_details(path, details):
@@ -360,6 +423,8 @@ class Recorder:
 
     open_source(record_to) opens the camera and returns a FrameSource. Given
     a path it also records a .bag there; given None it only streams.
+    on_clip_saved(name), if given, is called on the camera loop once a clip's
+    files are closed, for example to upload it.
 
     counter is the clip counter's file (see take_clip_number), and domain goes
     into every clip's details.
@@ -369,8 +434,10 @@ class Recorder:
     they share.
     """
 
-    def __init__(self, open_source, folder, counter, clock=datetime.now, domain=None):
+    def __init__(self, open_source, folder, counter, clock=datetime.now, domain=None,
+                 on_clip_saved=None):
         self._open_source = open_source
+        self._on_clip_saved = on_clip_saved  # called with each clip's name once it is closed
         self._folder = str(folder)
         self._counter = str(counter)
         self._clock = clock
@@ -384,6 +451,7 @@ class Recorder:
         self._clip_started = None  # time.monotonic() when that clip started
         self._last_clip = None
         self._error = None
+        self._error_from_preview = False  # the error came from the live view, not a clip
         self._session_failed = False
         self._jpeg = None  # the latest camera image, JPEG encoded
         self._jpeg_count = 0  # goes up by one with every new image
@@ -498,10 +566,11 @@ class Recorder:
             with self._open_source(None) as source:
                 for frame in source:
                     self._publish(frame.image)
+                    self._clear_preview_error()
                     if self._should_leave(recording=False):
                         break
         except RuntimeError as error:
-            self._report(error)
+            self._report(error, from_preview=True)
 
     def _record_clip(self):
         started = self._clock()
@@ -513,14 +582,15 @@ class Recorder:
         except (OSError, RuntimeError) as error:
             self._report(error)
             return
-        name = free_clip_name(self._folder, clip_name(number, started))
+        with self._lock:
+            fields = dict(self._details)
+        name = free_clip_name(self._folder, clip_name(number, started, fields))
         bag_path = os.path.join(self._folder, name + '.bag')
         video_path = os.path.join(self._folder, name + '.mp4')
         details_path = os.path.join(self._folder, name + '.json')
-        with self._lock:
-            details = {'clip': name, 'number': number, 'domain': self._domain,
-                       'started': started.isoformat(timespec='seconds'), 'seconds': None,
-                       **self._details, 'bad': False}
+        details = {'clip': name, 'number': number, 'domain': self._domain,
+                   'started': started.isoformat(timespec='seconds'), 'seconds': None,
+                   **fields, 'bad': False}
         # Until the clip ends, its .json says bad, so a clip cut short by a pulled battery or a
         # killed process is never taken for a good one. It is written before the camera starts,
         # so every .bag has one.
@@ -604,6 +674,8 @@ class Recorder:
             for path in (self._folder, bag_path, video_path):
                 if os.path.exists(path):
                     hand_to_user(path)
+        if recorded and self._on_clip_saved is not None:
+            self._on_clip_saved(name)
         if quitting is not None:
             raise quitting
 
@@ -623,14 +695,25 @@ class Recorder:
         with self._lock:
             return self._quit
 
-    def _report(self, error):
+    def _report(self, error, from_preview=False):
         self._session_failed = True
         with self._lock:
             # The loop retries every second, so only print a new message.
             if str(error) != self._error:
                 print(f'camera error: {error}')
             self._error = str(error)
+            self._error_from_preview = from_preview
             self._wanted = False
+
+    def _clear_preview_error(self):
+        """Clear a live view error once the live view works again.
+
+        A clip's error stays on the page until the next Record, so it is not missed.
+        """
+        with self._lock:
+            if self._error_from_preview:
+                self._error = None
+                self._error_from_preview = False
 
 
 def open_camera(width, height, fps, record_to):
@@ -644,13 +727,16 @@ def open_camera(width, height, fps, record_to):
     return LiveSource(width, height, fps, record_to=record_to)
 
 
-def make_server(recorder, port):
-    """Build the web server for a recorder. It only listens on this machine."""
+def make_server(recorder, port, uploader=None):
+    """Build the web server for a recorder. It only listens on this machine.
+
+    With an uploader, the status also carries its line about uploads.
+    """
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
             if self.path == '/':
-                self._send('text/html; charset=utf-8', PAGE.encode())
+                self._send('text/html; charset=utf-8', page_html().encode())
             elif self.path == '/status':
                 self._send_status()
             elif self.path == '/stream':
@@ -692,7 +778,9 @@ def make_server(recorder, port):
             return json.loads(self.rfile.read(length))
 
         def _send_status(self):
-            self._send('application/json', json.dumps(recorder.status()).encode())
+            status = recorder.status()
+            status['upload'] = uploader.status() if uploader is not None else None
+            self._send('application/json', json.dumps(status).encode())
 
         def _send_error(self, code, error):
             self._send('application/json', json.dumps({'error': str(error)}).encode(), code)
@@ -722,8 +810,8 @@ def make_server(recorder, port):
                     self.wfile.write(
                         b'--frame\r\nContent-Type: image/jpeg\r\nContent-Length: '
                         + str(len(jpeg)).encode() + b'\r\n\r\n' + jpeg + b'\r\n')
-            except (BrokenPipeError, ConnectionResetError):
-                pass  # the browser tab was closed
+            except ConnectionError:
+                pass  # the browser tab was closed or reloaded
 
         def log_message(self, *args):
             pass  # keep the terminal quiet
@@ -747,9 +835,19 @@ def parse_args(argv=None):
     parser.add_argument(
         '--fps', type=int, default=None,
         help='default 30 on USB 3 and 10 on USB 2')
+    parser.add_argument(
+        '--upload', action=argparse.BooleanOptionalAction, default=None,
+        help='upload each clip to Google Drive once it is saved '
+             '(default: on for indoor, off for outdoor)')
+    parser.add_argument(
+        '--keep-local', action='store_true',
+        help='keep uploaded clips on this computer (default: delete each one once it is '
+             'on the Drive with matching checksums)')
     args = parser.parse_args(argv)
     if args.out is None:
         args.out = domain_folder(args.domain)
+    if args.upload is None:
+        args.upload = args.domain == 'indoor'
     return args
 
 
@@ -761,8 +859,25 @@ def main(argv=None):
     def open_session(record_to):
         return ProcessSource(open_camera, (args.width, args.height, args.fps, record_to))
 
-    recorder = Recorder(open_session, args.out, counter_path(), domain=args.domain)
-    server = make_server(recorder, args.port)
+    uploader = None
+    if args.upload:
+        # Imported here because clip_storage imports this module.
+        from perch_perception.data_collection import auto_upload, clip_storage
+        uploader = auto_upload.AutoUploader(
+            args.out, clip_storage.drive_folder(args.domain), delete_after=not args.keep_local,
+            index_root=clip_storage.DRIVE_FOLDER)
+        problem = uploader.setup_problem()
+        if problem is None:
+            then = '' if args.keep_local else ', then deleted here'
+            print('each clip is uploaded to the Drive when the next one starts, '
+                  f'so it can still be marked bad until then{then}')
+        else:
+            print(f'warning: clips will not upload until this is fixed: {problem}')
+
+    recorder = Recorder(
+        open_session, args.out, counter_path(), domain=args.domain,
+        on_clip_saved=uploader.clip_saved if uploader is not None else None)
+    server = make_server(recorder, args.port, uploader)
     # The web server runs on its own thread; the camera loop keeps this one.
     threading.Thread(target=server.serve_forever, daemon=True).start()
     print(f'open http://localhost:{args.port} in your browser')
@@ -779,6 +894,12 @@ def main(argv=None):
     finally:
         server.shutdown()
         server.server_close()
+        unsent = uploader.unsent() if uploader is not None else []
+        if unsent:
+            folder = '' if args.out == domain_folder(args.domain) else f' --folder {args.out}'
+            print(f'not uploaded yet: {", ".join(unsent)}; send them with: '
+                  f'python -m perch_perception.data_collection.clip_storage upload '
+                  f'--domain {args.domain}{folder}')
     return 0
 
 

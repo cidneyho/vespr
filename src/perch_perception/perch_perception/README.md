@@ -220,7 +220,8 @@ python -m perch_perception.data_collection.record --domain indoor|outdoor [--out
 ```
 
 A camera loop plus a small web server. Open `http://localhost:8080` to get a live view of the
-left IR image, a Record / Stop button, fields for the clip's site, branch, light and notes, and a
+left IR image, a Record / Stop button, fields for the clip's branch, tilt, yaw, height, support,
+camera mount, light and notes, and a
 button to mark the last clip bad. Run it on the Jetson and reach the page through an SSH
 tunnel (see "Recording clips" in the package README). Do not run it on John's Mac, which
 kernel-panicked twice while it streamed. At startup it prints the computer's clock, which goes
@@ -273,7 +274,7 @@ The details file:
 | `domain` | `indoor` or `outdoor`, from `--domain` |
 | `started` | The start time from the computer's clock, for example `2026-10-23T14:02:11`. Wrong if the Jetson's clock was not set. |
 | `seconds` | How long the clip is, from its first frame to its last, as its `.mp4` plays. `null` until the clip ends, and so it stays `null` only when the recorder never got to the end, as after a pulled battery or a killed recorder. |
-| `site`, `branch`, `light`, `notes` | What was in the page's fields when Record was pressed. Spaces at the ends are trimmed. |
+| `branch`, `tilt`, `yaw`, `height`, `support`, `mount`, `light`, `notes` | What was in the page's fields when Record was pressed. Spaces at the ends are trimmed. `mount` is `handheld`, `cart`, `misc` or blank. Clips from before 2026-10-29 have `site` too. |
 | `bad` | `true` if the clip was marked bad |
 | `error` | Why the clip was marked bad by itself: the camera's error, or `the recording did not finish`. Kept if the clip is unmarked later. |
 | `keep` | Only present once `trim` has set it: `[start, end]`, the seconds of the clip to extract (see Keeping part of a clip) |

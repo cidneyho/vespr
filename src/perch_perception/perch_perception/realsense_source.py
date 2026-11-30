@@ -10,6 +10,7 @@ imager's frame, so an image pixel and the depth pixel at the same (row,
 column) are the same point in the scene. No alignment step is needed.
 """
 
+import contextlib
 import os
 import sys
 
@@ -168,8 +169,11 @@ class _RealSenseSource(FrameSource):
 
     def close(self):
         if self._running:
-            self._pipeline.stop()
             self._running = False
+            # A pipeline stops itself when the camera drops off USB, and stopping it again
+            # raises. It is stopped either way.
+            with contextlib.suppress(RuntimeError):
+                self._pipeline.stop()
             # Dropping these references destroys the pipeline. That is the
             # moment librealsense finishes a .bag it was recording: without
             # it the file is left unindexed and cannot be replayed.

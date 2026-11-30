@@ -395,6 +395,28 @@ def put_on_drive(rclone, folder, names):
         rclone.files[name] = (folder / name).read_bytes()
 
 
+def test_upload_and_cleanup_leave_a_held_clip_alone(tmp_path):
+    write_clip(tmp_path)
+    rclone = FakeRclone(REMOTE, files={CLIP + '.bag': b'bag data', CLIP + '.mp4': b'mp4'})
+
+    clip_storage.upload(str(tmp_path), REMOTE, rclone, now=NOW, hold={CLIP})
+    clip_storage.cleanup(str(tmp_path), REMOTE, rclone, delete=True, now=NOW, hold={CLIP})
+
+    assert rclone.copies == []
+    assert (tmp_path / (CLIP + '.bag')).exists()
+
+
+def test_cleanup_deletes_a_clip_known_to_be_finished_even_if_just_written(tmp_path):
+    write_clip(tmp_path, modified=NOW)
+    rclone = FakeRclone(REMOTE, files={CLIP + '.bag': b'bag data', CLIP + '.mp4': b'mp4'})
+
+    clip_storage.cleanup(str(tmp_path), REMOTE, rclone, delete=True, now=NOW)
+    assert (tmp_path / (CLIP + '.bag')).exists()  # could still be being written
+
+    clip_storage.cleanup(str(tmp_path), REMOTE, rclone, delete=True, now=NOW, finished={CLIP})
+    assert not (tmp_path / (CLIP + '.bag')).exists()
+
+
 def test_cleanup_without_yes_deletes_nothing(tmp_path, capsys):
     write_clip(tmp_path)
     rclone = FakeRclone(REMOTE)
@@ -570,7 +592,7 @@ def test_cleanup_refuses_when_the_drive_folder_is_the_clip_folder_itself(tmp_pat
     assert sorted(os.listdir(tmp_path)) == [CLIP + '.bag', CLIP + '.mp4']
 
 
-@pytest.mark.skipif(os.geteuid() == 0, reason='root can read any file')
+@pytest.mark.skipif(getattr(os, 'geteuid', lambda: -1)() == 0, reason='root can read any file')
 def test_cleanup_keeps_a_clip_it_cannot_read_and_carries_on(tmp_path, capsys):
     write_clip(tmp_path, 'a')
     write_clip(tmp_path, 'b')
@@ -634,3 +656,18 @@ def test_a_login_that_expires_during_an_upload_gets_the_reconnect_command(tmp_pa
     assert exit_code == 1
     assert 'rclone config reconnect vespr-drive:' in capsys.readouterr().out
     assert len(rclone.copies) == 1  # every later copy would fail too, so it stops
+
+
+def test_upload_sends_a_clip_named_as_finished_even_if_just_written(tmp_path):
+    write_clip(tmp_path, modified=NOW - 5)
+    rclone = FakeRclone(REMOTE)
+
+    exit_code = clip_storage.upload(str(tmp_path), REMOTE, rclone, now=NOW, finished={CLIP})
+
+    assert exit_code == 0
+    assert set(rclone.files) == {CLIP + '.bag', CLIP + '.mp4'}
+
+
+def test_the_drive_folder_of_each_domain():
+    assert clip_storage.drive_folder('indoor') == 'vespr-drive:VESPR Recordings/Indoors'
+    assert clip_storage.drive_folder('outdoor') == 'vespr-drive:VESPR Recordings/Outdoors'

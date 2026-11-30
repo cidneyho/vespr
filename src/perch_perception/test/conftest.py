@@ -26,3 +26,13 @@ def tiny_run(tmp_path_factory):
     run_dir = prepare_run(dataset, config, image_size=64, day=date(2026, 10, 22))
     train_run(run_dir, config, device='cpu')
     return dataset, run_dir
+
+
+@pytest.fixture(autouse=True)
+def index_cache_in_tmp(tmp_path, monkeypatch):
+    """Keep the Clip index's cache of .json files out of the real ~/vespr_recordings.
+
+    Every upload to the default Drive folder rebuilds the index, which caches files there.
+    """
+    from perch_perception.data_collection import clip_index
+    monkeypatch.setattr(clip_index, 'default_cache', lambda: str(tmp_path / 'drive_index'))

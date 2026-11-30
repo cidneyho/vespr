@@ -1,6 +1,7 @@
 """An in-memory stand-in for the rclone runner in clip_storage.py."""
 
 import hashlib
+import os
 
 from perch_perception.data_collection.clip_storage import RcloneError, RemoteFile, clip_of
 
@@ -21,6 +22,7 @@ class FakeRclone:
         self.fail_on = set(fail_on)
         self.problem = problem
         self.copies = []  # (source, destination) of every copy asked for
+        self.sheets = {}  # destination: CSV text of every sheet written
 
     def setup_problem(self, remote):
         return self.problem
@@ -32,6 +34,25 @@ class FakeRclone:
             for name, data in self.files.items()
             if clip_of(name) is not None
         }
+
+    def list_entries(self, remote):
+        """Like rclone lsjson: every file, with a made-up Drive ID. Other folders are empty."""
+        if remote != self.remote:
+            return []
+        return [{'Name': name, 'ID': 'id-' + name} for name in self.files]
+
+    def copy_matching(self, remote, folder, pattern):
+        assert pattern == '*.json'
+        if remote != self.remote:
+            return
+        for name, data in self.files.items():
+            if name.endswith('.json'):
+                with open(os.path.join(folder, name), 'wb') as file:
+                    file.write(data)
+
+    def write_sheet(self, csv_path, destination):
+        with open(csv_path, encoding='utf-8') as file:
+            self.sheets[destination] = file.read()
 
     def copy_file(self, source, destination):
         self.copies.append((source, destination))

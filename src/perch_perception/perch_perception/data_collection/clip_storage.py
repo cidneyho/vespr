@@ -4,8 +4,11 @@
     python -m perch_perception.data_collection.clip_storage download --domain indoor NAME ...
     python -m perch_perception.data_collection.clip_storage download --domain indoor --missing
     python -m perch_perception.data_collection.clip_storage cleanup --domain indoor [--yes]
+    python -m perch_perception.data_collection.clip_storage index
 
 --domain is indoor or outdoor and picks both the local and the Drive folder.
+index rebuilds the "Clip index" sheet on the Drive, which lists every clip
+(see clip_index.py); upload rebuilds it too after sending clips.
 
 A clip is every file in the recordings folder that shares a name and ends in
 .bag, .mp4 or .json, for example 0042_2026-10-15T14-02-11.bag and
@@ -15,7 +18,8 @@ only once every file of the clip is on the Drive with a matching checksum.
 
 The copying is done by rclone, a separate program that has to be installed
 and logged in to Google Drive on each machine (see the package README).
-These commands never overwrite or delete anything on the Drive.
+These commands never overwrite or delete any clip on the Drive; the only file
+they replace there is the Clip index sheet.
 """
 
 import argparse
@@ -29,6 +33,7 @@ import sys
 import time
 from typing import NamedTuple
 
+from perch_perception.data_collection import clip_index
 from perch_perception.data_collection.record import domain_folder
 
 CLIP_EXTENSIONS = ('.bag', '.mp4', '.json')
@@ -270,6 +275,35 @@ class Rclone:
         """
         self._run(['copyto', '--ignore-existing', source, destination])
 
+    def list_entries(self, remote):
+        """Return rclone's listing of the files in remote, [{"Name": ..., "ID": ...}].
+
+        A folder that does not exist yet is empty rather than an error.
+        """
+        try:
+            return json.loads(self._run(['lsjson', '--files-only', remote]))
+        except RcloneError as error:
+            if error.exit_code == RCLONE_DIRECTORY_NOT_FOUND:
+                return []
+            raise
+
+    def copy_matching(self, remote, folder, pattern):
+        """Copy the files in remote that match pattern into a local folder.
+
+        Files already there unchanged are skipped, so only new ones download.
+        """
+        self._run(['copy', '--include', pattern, '--transfers', '16', remote, folder])
+
+    def write_sheet(self, csv_path, destination):
+        """Upload a CSV file as a Google Sheet, replacing the sheet if it is already there.
+
+        destination ends in .csv. --drive-import-formats turns the upload into a Google Sheet
+        named without the .csv; --drive-export-formats makes rclone list that sheet as
+        name.csv, so the next upload finds it and updates it in place, keeping its link.
+        """
+        self._run(['copyto', '--drive-import-formats', 'csv', '--drive-export-formats', 'csv',
+                   '--ignore-times', csv_path, destination])
+
     def _run(self, arguments):
         """Run rclone with arguments and return what it printed.
 
@@ -301,12 +335,21 @@ def _summary(counts):
     return ', '.join(parts) if parts else 'nothing to do'
 
 
-def upload(folder, remote, rclone, now=None):
+def drive_folder(domain):
+    """Return where a domain's clips go on the Drive, as rclone names it."""
+    return DRIVE_FOLDER + '/' + DOMAINS[domain]
+
+
+def upload(folder, remote, rclone, now=None, finished=(), hold=()):
     """Send every finished local clip that is not fully on the Drive yet.
 
     Prints one line per clip it acts on and a summary. Returns the exit
     code: 0 when everything that should have moved moved, 1 when any clip
     failed or conflicted. now is the current time; tests pass a fixed one.
+    finished names clips known to be complete, such as one the recorder just
+    closed, so they are sent even if they changed in the last minute. hold
+    names clips to leave alone for now, such as the recorder's last clip,
+    which can still be marked bad.
     """
     now = time.time() if now is None else now
     local = list_local(folder)
@@ -318,8 +361,10 @@ def upload(folder, remote, rclone, now=None):
     counts = {'uploaded': 0, 'already on the Drive': 0, 'skipped': 0,
               'with conflicts': 0, 'failed': 0}
     for clip, names in group_clips(local).items():
+        if clip in hold:
+            continue
         files = [local[name] for name in names]
-        if still_being_written(files, now):
+        if clip not in finished and still_being_written(files, now):
             print(f'skipped  {clip}: still being written')
             counts['skipped'] += 1
             continue
@@ -414,13 +459,13 @@ def download(folder, remote, rclone, names=(), missing=False):
     return 1 if counts['not found'] or counts['with conflicts'] or counts['failed'] else 0
 
 
-def cleanup(folder, remote, rclone, delete=False, now=None):
+def cleanup(folder, remote, rclone, delete=False, now=None, finished=(), hold=()):
     """List the local clips that are safely on the Drive, and delete them if delete=True.
 
     A clip is safe when every one of its files is on the Drive with the same
     MD5 checksum. A clip still being written is always kept. Clips that are
-    kept are reported, not treated as errors. Returns the exit code: 1 only
-    when a deletion failed.
+    kept are reported, not treated as errors. finished and hold are as for
+    upload. Returns the exit code: 1 only when a deletion failed.
     """
     now = time.time() if now is None else now
     local = list_local(folder)
@@ -431,10 +476,12 @@ def cleanup(folder, remote, rclone, delete=False, now=None):
     remote_files = rclone.list_files(remote)
     safe = failed = freed = 0
     for clip, names in group_clips(local).items():
+        if clip in hold:
+            continue
         files = [local[name] for name in names]
         paths = [os.path.join(folder, name) for name in names]
         size = sum(file.size for file in files)
-        if still_being_written(files, now):
+        if clip not in finished and still_being_written(files, now):
             print(f'kept    {clip}: still being written')
             continue
         problem = deletion_problem(paths, remote_files)
@@ -468,6 +515,21 @@ def cleanup(folder, remote, rclone, delete=False, now=None):
     return 1 if failed else 0
 
 
+def refresh_index(rclone, root=DRIVE_FOLDER):
+    """Rebuild the Clip index sheet and say how it went. Returns True if it was rebuilt.
+
+    A failure is printed, not raised: the clips themselves are what matters.
+    """
+    print('updating the Clip index sheet on the Drive...')
+    try:
+        count = clip_index.refresh(rclone, root, DOMAINS, clip_of)
+    except (RcloneError, OSError) as error:
+        print(f'the Clip index sheet was not updated: {error}')
+        return False
+    print(f'the Clip index sheet lists {_count(count, "clip")}')
+    return True
+
+
 def parse_args(argv=None):
     # --domain, --folder and --remote belong to every command, so they can
     # be given after it: 'upload --domain indoor'. A parent parser is
@@ -497,8 +559,12 @@ def parse_args(argv=None):
         'cleanup', parents=[shared], help='delete local clips that are safely on the Drive')
     cleanup_parser.add_argument(
         '--yes', action='store_true', help='delete them; without it, only list them')
+    commands.add_parser(
+        'index', help='rebuild the Clip index sheet, which lists every clip on the Drive')
 
     args = parser.parse_args(argv)
+    if args.command == 'index':
+        return args
     if args.command == 'download' and not args.names and not args.missing:
         download_parser.error('name the clips to download, or pass --missing')
     # The domain fills in whichever folder was not given, so indoor and
@@ -506,13 +572,23 @@ def parse_args(argv=None):
     if args.folder is None:
         args.folder = domain_folder(args.domain)
     if args.remote is None:
-        args.remote = DRIVE_FOLDER + '/' + DOMAINS[args.domain]
+        args.remote = drive_folder(args.domain)
     return args
 
 
 def main(argv=None, rclone=None):
     """Run one command and return its exit code. Tests pass a stand-in rclone."""
     args = parse_args(argv)
+    if args.command == 'index':
+        rclone = Rclone() if rclone is None else rclone
+        problem = rclone.setup_problem(DRIVE_FOLDER)
+        if problem is not None:
+            print(problem)
+            return 1
+        rebuilt = refresh_index(rclone)
+        if not rebuilt:
+            print(f'if the login expired, run: rclone config reconnect {remote_name(DRIVE_FOLDER)}')
+        return 0 if rebuilt else 1
     # Run over ssh, stdout is a pipe, which Python sends in large blocks, so
     # nothing would appear until the command ends. Line buffering sends each
     # line as soon as it is printed.
@@ -533,7 +609,11 @@ def main(argv=None, rclone=None):
             print(problem)
             return 1
         if args.command == 'upload':
-            return upload(args.folder, args.remote, rclone)
+            exit_code = upload(args.folder, args.remote, rclone)
+            # The sheet sits next to the default Drive folders, so only an upload there updates it.
+            if args.remote == drive_folder(args.domain):
+                refresh_index(rclone)
+            return exit_code
         if args.command == 'download':
             return download(args.folder, args.remote, rclone, args.names, args.missing)
         return cleanup(args.folder, args.remote, rclone, delete=args.yes)

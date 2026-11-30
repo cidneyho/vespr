@@ -64,11 +64,12 @@ class FakeCamera:
         return source
 
 
-def make_recorder(camera, folder, counter=None, domain='outdoor'):
+def make_recorder(camera, folder, counter=None, domain='outdoor', on_clip_saved=None):
     # The real counter sits next to the domain folders; a test keeps its own in the clip folder.
     if counter is None:
         counter = os.path.join(str(folder), 'next_clip_id')
-    return record.Recorder(camera, folder, counter, clock=lambda: NOW, domain=domain)
+    return record.Recorder(camera, folder, counter, clock=lambda: NOW, domain=domain,
+                           on_clip_saved=on_clip_saved)
 
 
 def record_one_clip(recorder, details=None):
@@ -77,7 +78,11 @@ def record_one_clip(recorder, details=None):
 
 
 def read_details(folder, clip=CLIP):
-    return json.loads((folder / (clip + '.json')).read_text())
+    """Read the .json of the clip named clip, or clip followed by its settings."""
+    paths = [path for path in folder.glob(clip + '*.json')
+             if path.stem == clip or path.stem.startswith(clip + '_')]
+    assert len(paths) == 1, f'expected one clip named {clip}, found {paths}'
+    return json.loads(paths[0].read_text())
 
 
 def count_video_frames(path):
@@ -95,6 +100,43 @@ def test_clip_name_is_the_clip_number_then_the_start_time_without_colons():
 
 def test_clip_numbers_above_9999_keep_every_digit():
     assert record.clip_name(12345, NOW) == '12345_2026-10-10T14-32-05'
+
+
+def test_clip_name_ends_with_the_filled_in_settings_in_a_fixed_order():
+    details = {'light': 'dim', 'branch': 'rig-pos1', 'tilt': '15', 'yaw': '', 'height': 'level',
+               'support': 'rope', 'mount': 'cart', 'notes': 'head-on'}
+
+    assert (record.clip_name(42, NOW, details)
+            == '0042_2026-10-10T14-32-05_branch-rig-pos1_tilt-15_height-level_support-rope'
+               '_mount-cart_light-dim')
+
+
+def test_a_negative_setting_keeps_its_sign_in_the_name():
+    details = {'tilt': '-15', 'yaw': ' - 30', 'height': 'low'}
+
+    assert (record.clip_name(42, NOW, details)
+            == '0042_2026-10-10T14-32-05_tilt--15_yaw--30_height-low')
+    assert record.clip_name(42, NOW, {'yaw': '+30'}).endswith('_yaw-+30')
+
+
+def test_typed_settings_are_made_safe_and_short_in_the_name():
+    details = {'branch': ' big oak/2 ', 'yaw': 'tape_3', 'tilt': 'x' * 40}
+
+    name = record.clip_name(42, NOW, details)
+
+    assert name == ('0042_2026-10-10T14-32-05_branch-big-oak-2_tilt-' + 'x' * 20
+                    + '_yaw-tape-3')
+    assert name.split('_')[0] == '0042'  # the number is still everything before the first _
+
+
+def test_a_recording_is_named_by_its_settings(tmp_path):
+    recorder = make_recorder(FakeCamera(), tmp_path)
+
+    record_one_clip(recorder, {'branch': 'rig-pos1', 'mount': 'handheld'})
+
+    details = read_details(tmp_path)
+    assert details['clip'] == CLIP + '_branch-rig-pos1_mount-handheld'
+    assert (tmp_path / (details['clip'] + '.bag')).exists()
 
 
 def test_without_a_counter_file_the_first_clip_is_number_1(tmp_path):
@@ -178,7 +220,8 @@ def test_a_recording_writes_its_details_next_to_the_bag(tmp_path):
     seconds = details.pop('seconds')
     assert details == {
         'clip': CLIP, 'number': 1, 'domain': 'outdoor', 'started': '2026-10-10T14:32:05',
-        'site': '', 'branch': '', 'light': '', 'notes': '', 'bad': False}
+        'branch': '', 'tilt': '', 'yaw': '', 'height': '', 'support': '', 'mount': '',
+        'light': '', 'notes': '', 'bad': False}
     assert seconds >= 0
 
 
@@ -327,22 +370,25 @@ def test_unmarking_after_a_failed_last_write_saves_the_whole_clip(tmp_path, monk
 def test_the_details_given_with_start_are_saved_with_the_clip(tmp_path):
     recorder = make_recorder(FakeCamera(), tmp_path)
 
-    record_one_clip(recorder, {'site': ' Park ', 'branch': '7', 'light': 'overcast',
+    record_one_clip(recorder, {'branch': ' rig-pos1 ', 'tilt': '15', 'yaw': 'tape 3',
+                               'height': 'level', 'support': 'rope', 'mount': 'cart',
+                               'light': 'dim',
                                'notes': 'head-on'})
 
     details = read_details(tmp_path)
-    assert (details['site'], details['branch'], details['light'], details['notes']) == (
-        'Park', '7', 'overcast', 'head-on')
+    fields = ('branch', 'tilt', 'yaw', 'height', 'support', 'mount', 'light', 'notes')
+    assert ([details[field] for field in fields]
+            == ['rig-pos1', '15', 'tape 3', 'level', 'rope', 'cart', 'dim', 'head-on'])
 
 
 def test_the_details_carry_over_to_the_next_clip(tmp_path):
     recorder = make_recorder(FakeCamera(), tmp_path)
-    record_one_clip(recorder, {'site': 'park', 'branch': '7'})
+    record_one_clip(recorder, {'branch': '7', 'tilt': '15'})
 
     record_one_clip(recorder)
 
     details = read_details(tmp_path, '0002_2026-10-10T14-32-05')
-    assert (details['site'], details['branch']) == ('park', '7')
+    assert (details['branch'], details['tilt']) == ('7', '15')
     assert recorder.status()['details']['branch'] == '7'
 
 
@@ -359,6 +405,91 @@ def test_a_detail_that_is_not_text_is_refused(tmp_path):
 
     with pytest.raises(ValueError, match='branch'):
         recorder.start({'branch': 7})
+
+
+@pytest.mark.parametrize('height', ['low', 'level', 'high', ''])
+def test_a_height_from_the_dropdown_is_accepted(tmp_path, height):
+    recorder = make_recorder(FakeCamera(), tmp_path)
+
+    record_one_clip(recorder, {'height': height})
+
+    assert read_details(tmp_path)['height'] == height
+
+
+def test_a_height_not_in_the_dropdown_is_refused(tmp_path):
+    recorder = make_recorder(FakeCamera(), tmp_path)
+
+    with pytest.raises(ValueError, match='height'):
+        recorder.start({'height': 'above'})
+    assert recorder.status()['state'] == 'preview'
+
+
+@pytest.mark.parametrize('support', ['rope', 'line', ''])
+def test_a_support_from_the_dropdown_is_accepted(tmp_path, support):
+    recorder = make_recorder(FakeCamera(), tmp_path)
+
+    record_one_clip(recorder, {'support': support})
+
+    assert read_details(tmp_path)['support'] == support
+
+
+def test_a_support_not_in_the_dropdown_is_refused(tmp_path):
+    recorder = make_recorder(FakeCamera(), tmp_path)
+
+    with pytest.raises(ValueError, match='support'):
+        recorder.start({'support': 'clamp'})
+    assert recorder.status()['state'] == 'preview'
+
+
+def test_a_choice_added_to_a_dropdown_is_accepted_and_shown(tmp_path, monkeypatch):
+    monkeypatch.setitem(record.DROPDOWNS, 'support', ('rope', 'clamp'))
+    recorder = make_recorder(FakeCamera(), tmp_path)
+
+    record_one_clip(recorder, {'support': 'clamp'})
+
+    assert read_details(tmp_path)['support'] == 'clamp'
+    assert '<option>clamp</option>' in record.page_html()
+
+
+@pytest.mark.parametrize('mount', ['handheld', 'cart', 'misc', ''])
+def test_a_mount_from_the_dropdown_is_accepted(tmp_path, mount):
+    recorder = make_recorder(FakeCamera(), tmp_path)
+
+    record_one_clip(recorder, {'mount': mount})
+
+    assert read_details(tmp_path)['mount'] == mount
+
+
+def test_a_mount_not_in_the_dropdown_is_refused(tmp_path):
+    recorder = make_recorder(FakeCamera(), tmp_path)
+
+    with pytest.raises(ValueError, match='mount'):
+        recorder.start({'mount': 'drone'})
+    assert recorder.status()['state'] == 'preview'
+
+
+@pytest.mark.parametrize('light', ['dim', 'indoors', 'bright', 'dark', ''])
+def test_a_light_from_the_dropdown_is_accepted(tmp_path, light):
+    recorder = make_recorder(FakeCamera(), tmp_path)
+
+    record_one_clip(recorder, {'light': light})
+
+    assert read_details(tmp_path)['light'] == light
+
+
+def test_a_light_not_in_the_dropdown_is_refused(tmp_path):
+    recorder = make_recorder(FakeCamera(), tmp_path)
+
+    with pytest.raises(ValueError, match='light'):
+        recorder.start({'light': 'overcast'})
+    assert recorder.status()['state'] == 'preview'
+
+
+def test_the_site_field_is_gone(tmp_path):
+    recorder = make_recorder(FakeCamera(), tmp_path)
+
+    with pytest.raises(ValueError, match='site'):
+        recorder.start({'site': 'park'})
 
 
 def test_a_bag_left_by_a_camera_that_failed_to_start_keeps_its_details_marked_bad(tmp_path):
@@ -632,6 +763,41 @@ def test_a_repeating_camera_error_is_printed_once(tmp_path, capsys):
     assert capsys.readouterr().out.count('no RealSense camera is connected') == 1
 
 
+def test_a_live_view_error_clears_once_the_camera_works_again(tmp_path):
+    working = FakeCamera()
+    camera_is_back = False
+
+    def camera(record_to):
+        if not camera_is_back:
+            raise RuntimeError('no RealSense camera is connected')
+        return working(record_to)
+
+    recorder = make_recorder(camera, tmp_path)
+    recorder.run_session()
+    assert recorder.status()['error'] == 'no RealSense camera is connected'
+
+    camera_is_back = True
+    recorder.run_session()
+
+    assert recorder.status()['error'] is None
+
+
+def test_a_clip_error_stays_on_the_page_while_the_live_view_works(tmp_path):
+    working = FakeCamera()
+
+    def camera_that_fails_to_record(record_to):
+        if record_to is not None:
+            raise RuntimeError('the camera stopped while starting')
+        return working(record_to)
+
+    recorder = make_recorder(camera_that_fails_to_record, tmp_path)
+    record_one_clip(recorder)
+
+    recorder.run_session()  # back to the live view, which works
+
+    assert recorder.status()['error'] == 'the camera stopped while starting'
+
+
 class EndlessSource(ListSource):
     """Yields the same frame at about 100 fps until it is closed, like a camera."""
 
@@ -718,7 +884,7 @@ def test_posting_start_requests_a_recording(served):
 def test_posting_start_with_details_keeps_them_for_the_clip(served):
     recorder, base = served
 
-    assert post(base + '/start', {'site': 'park', 'branch': '7'}) == 200
+    assert post(base + '/start', {'branch': '7', 'yaw': 'tape 2'}) == 200
     assert recorder.status()['details']['branch'] == '7'
 
 
@@ -788,8 +954,13 @@ def test_the_page_has_the_detail_fields_and_the_bad_button(served):
 
     page = urllib.request.urlopen(base + '/', timeout=5).read().decode()
 
-    for field in ('site', 'branch', 'light', 'notes'):
+    for field in ('branch', 'tilt', 'yaw', 'height', 'support', 'mount', 'light', 'notes'):
         assert f'id="{field}"' in page
+    assert 'id="site"' not in page
+    for option in ('low', 'level', 'high', 'rope', 'handheld', 'cart', 'misc', 'dim', 'indoors',
+                   'bright', 'dark'):
+        assert f'<option>{option}</option>' in page
+    assert '{' + 'support}' not in page  # every dropdown placeholder was filled in
     assert 'id="bad"' in page
 
 
@@ -814,7 +985,8 @@ def test_status_is_served_as_json(served):
 
     body = urllib.request.urlopen(base + '/status', timeout=5).read()
 
-    assert json.loads(body) == recorder.status()
+    # Without an uploader the status carries an empty upload line.
+    assert json.loads(body) == {**recorder.status(), 'upload': None}
 
 
 def test_the_stream_serves_the_latest_camera_image(served):
@@ -862,3 +1034,70 @@ def test_a_clip_never_replaces_an_earlier_clip_with_the_same_name(tmp_path):
     assert camera.opened_with == [str(tmp_path / (CLIP + '-3.bag'))]
     assert (tmp_path / (CLIP + '.bag')).read_bytes() == b'earlier clip'
     assert read_details(tmp_path, CLIP + '-3')['clip'] == CLIP + '-3'
+
+
+def test_a_saved_clip_is_handed_on_once_its_files_are_closed(tmp_path):
+    saved = []
+    recorder = make_recorder(
+        FakeCamera(), tmp_path,
+        on_clip_saved=lambda name: saved.append((name, (tmp_path / (name + '.mp4')).exists())))
+    recorder.start()
+
+    recorder.run_session()
+
+    assert saved == [(CLIP, True)]
+    assert recorder.status()['state'] == 'preview'
+
+
+def test_a_preview_session_hands_on_no_clip(tmp_path):
+    saved = []
+    recorder = make_recorder(FakeCamera(), tmp_path, on_clip_saved=saved.append)
+
+    recorder.run_session()
+
+    assert saved == []
+
+
+def test_a_camera_that_fails_to_open_hands_on_no_clip(tmp_path):
+    def broken_camera(record_to):
+        raise RuntimeError('no camera')
+
+    saved = []
+    recorder = make_recorder(broken_camera, tmp_path, on_clip_saved=saved.append)
+    recorder.start()
+
+    recorder.run_session()
+
+    assert saved == []
+
+
+def test_indoor_clips_upload_by_default():
+    assert record.parse_args(['--domain', 'indoor']).upload is True
+
+
+def test_outdoor_clips_do_not_upload_by_default():
+    assert record.parse_args(['--domain', 'outdoor']).upload is False
+
+
+def test_upload_can_be_turned_off_or_on_for_either_domain():
+    assert record.parse_args(['--domain', 'indoor', '--no-upload']).upload is False
+    assert record.parse_args(['--domain', 'outdoor', '--upload']).upload is True
+
+
+class FixedUploader:
+    def status(self):
+        return 'Uploaded a clip'
+
+
+def test_status_carries_the_upload_line(tmp_path):
+    recorder = make_recorder(FakeCamera(), tmp_path)
+    server = record.make_server(recorder, port=0, uploader=FixedUploader())
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        url = f'http://127.0.0.1:{server.server_address[1]}/status'
+        status = json.loads(urllib.request.urlopen(url, timeout=5).read())
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    assert status['upload'] == 'Uploaded a clip'
