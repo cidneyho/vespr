@@ -1,14 +1,15 @@
-"""Import a labeling tool's export of one finished batch into the dataset's labels folder.
+"""Import a labeling tool's export of finished batches into the dataset's labels folder.
 
-    python -m perch_perception.training.import_labels ~/Downloads/batch_001_export.zip
+    python -m perch_perception.training.import_labels ~/Downloads/export.zip
 
 The export is the tool's YOLO segmentation export (CVAT's "Ultralytics YOLO Segmentation" or
 Roboflow's "YOLOv8/YOLO11 segmentation"), as a zip or an unzipped folder. Each label is matched
 to its frame by file name and copied to labels/<frame_id>.txt. Clips that now have labels and no
 split yet are given train or val in splits.csv.
 
-The import is refused, changing nothing, unless the export covers exactly the frames of one
-batch, every label matches a frame in the manifest, and every polygon is well formed.
+An export may hold several batches, because a Roboflow export holds every batch of its project.
+The import is refused, changing nothing, unless it covers every frame of each batch it holds,
+every label matches a frame in the manifest, and every polygon is well formed.
 """
 
 import argparse
@@ -32,9 +33,9 @@ from perch_perception.training.dataset import (
 
 @dataclass
 class ImportSummary:
-    """What one import_batch run did."""
+    """What one import_batches run did."""
 
-    batch: str  # the batch the export covered, for example 'batch_001'
+    batches: list  # the batches the export covered, for example ['batch_001']
     labels: int  # label files imported
     empty: int  # of those, how many have no polygon: the frame shows no branch
     replaced: int  # of those, how many frames already had a label, now replaced
@@ -50,6 +51,42 @@ def original_stem(name):
     # A regular expression anchored at the end ($): '_png', '_jpg' or '_jpeg', then '.rf.' and
     # a hex hash. Only that exact suffix is cut off.
     return re.sub(r'_(png|jpg|jpeg)\.rf\.[0-9a-f]+$', '', name)
+
+
+def _name_key(name):
+    """Return a frame id with what Roboflow changes in a name evened out, to compare names by.
+
+    Roboflow writes '+' and repeated '-' as a single '-': tilt-+30_yaw--60 comes back as
+    tilt-30_yaw-60 (seen in an export on 2026-11-30). Signs are lost, but the clip's number and
+    start time still tell its frames from another clip's.
+    """
+    return re.sub(r'[^A-Za-z0-9_]+', '-', name)
+
+
+def match_frames(labels, frame_ids):
+    """Return {frame_id: label text} for an export's {name: label text}.
+
+    A name that is a frame id is that frame. Any other is matched by _name_key, and one that
+    matches no frame is returned unchanged. Raises DatasetError if a name could be several
+    frames, or if two names are the same frame.
+    """
+    frame_ids = set(frame_ids)
+    by_key = {}
+    for frame in frame_ids:
+        by_key.setdefault(_name_key(frame), []).append(frame)
+    matched = {}
+    sources = {}  # frame_id: name in the export, to name both labels of a duplicate
+    for name, text in labels.items():
+        found = [name] if name in frame_ids else by_key.get(_name_key(name), [name])
+        if len(found) > 1:
+            raise DatasetError(f'label {name} could be any of these frames: '
+                               f'{_some(sorted(found))}')
+        frame = found[0]
+        if frame in matched:
+            raise DatasetError(f'{sources[frame]} and {name} are both labels for frame {frame}')
+        matched[frame] = text
+        sources[frame] = name
+    return matched
 
 
 def _is_label_file(name):
@@ -121,11 +158,11 @@ def _clean_label(text):
     return ''.join(f'{line}\n' for line in lines)
 
 
-def import_batch(dataset, export):
-    """Import an export of one finished batch into labels/ and give new clips a split.
+def import_batches(dataset, export):
+    """Import an export of finished batches into labels/ and give new clips a split.
 
-    Every check runs before anything is written: the export must hold labels for exactly the
-    frames of one batch, and every polygon must be well formed. A frame that was already
+    Every check runs before anything is written: the export must hold a label for every frame of
+    each batch it has any of, and every polygon must be well formed. A frame that was already
     labeled gets its label replaced. Raises DatasetError, changing nothing, if a check fails.
     """
     check_splits(dataset)
@@ -138,6 +175,7 @@ def import_batch(dataset, export):
     # Every label must belong to a frame that was packed into a batch.
     frames = dataset.read_frames()
     by_id = {row.frame_id: row for row in frames}
+    labels = match_frames(labels, by_id)
     unknown = sorted(name for name in labels if name not in by_id)
     if unknown:
         raise DatasetError(f'{len(unknown)} labels match no frame in manifest.csv: '
@@ -147,20 +185,20 @@ def import_batch(dataset, export):
         raise DatasetError(f'{len(unpacked)} labels are for frames that were never packed into '
                            f'a batch: {_some(unpacked)}')
 
-    # The export must cover one batch, all of it, because a tool may export an empty label for
-    # a frame nobody looked at. Only a finished batch tells "no branch" from "not labeled".
+    # The export must cover all of each batch it holds, because a tool may export an empty label
+    # for a frame nobody looked at. Only a finished batch tells "no branch" from "not labeled".
     batches = sorted({by_id[name].batch for name in labels})
-    if len(batches) > 1:
-        raise DatasetError(f'the export holds labels from more than one batch: '
-                           f'{", ".join(batches)}. Import one batch at a time.')
-    batch = batches[0]
-    batch_frames = [row.frame_id for row in frames if row.batch == batch]
-    missing = [name for name in batch_frames if name not in labels]
-    if missing:
+    problems = []
+    for batch in batches:
+        batch_frames = [row.frame_id for row in frames if row.batch == batch]
+        missing = [name for name in batch_frames if name not in labels]
+        if missing:
+            problems.append(f'{len(missing)} of {len(batch_frames)} frames of {batch}: '
+                            f'{_some(missing)}')
+    if problems:
         raise DatasetError(
-            f'the export is missing {len(missing)} of {len(batch_frames)} frames of {batch}: '
-            f'{_some(missing)}. Finish the whole batch in the labeling tool, marking frames '
-            'with no branch, then export it again.')
+            f'the export is missing {"; ".join(problems)}. Finish the whole batch in the '
+            'labeling tool, marking frames with no branch, then export it again.')
 
     empty = 0
     for name in sorted(labels):
@@ -195,14 +233,14 @@ def import_batch(dataset, export):
     # Everything checked, so now the labels and splits are written.
     dataset.labels_dir.mkdir(parents=True, exist_ok=True)
     replaced = 0
-    for name in batch_frames:
+    for name in labels:
         if dataset.is_labeled(name):
             replaced += 1
         dataset.label_path(name).write_text(_clean_label(labels[name]))
     dataset.write_splits(splits)
     check_splits(dataset)
 
-    return ImportSummary(batch, len(labels), empty, replaced, new_splits)
+    return ImportSummary(batches, len(labels), empty, replaced, new_splits)
 
 
 def split_counts(dataset):
@@ -229,12 +267,12 @@ def main(argv=None):
     args = parse_args(argv)
     dataset = Dataset(args.dataset)
     try:
-        summary = import_batch(dataset, args.export.expanduser())
+        summary = import_batches(dataset, args.export.expanduser())
     except DatasetError as error:
         print(f'error: {error}', file=sys.stderr)
         return 1
 
-    print(f'imported {summary.labels} labels of {summary.batch}')
+    print(f'imported {summary.labels} labels of {", ".join(summary.batches)}')
     print(f'replaced {summary.replaced} labels that were imported before')
     print(f'{summary.empty} of {summary.labels} frames came back with no branch')
     for clip, split in summary.new_splits.items():

@@ -138,12 +138,14 @@ frame, and mark the ones with no branch (in Roboflow, "null"), because some tool
 label for a frame nobody looked at, and only a finished batch tells "no branch" apart from "not
 labeled yet".
 
-Export the batch:
+Export the batch, or several finished batches at once:
 
 - **CVAT**: "Ultralytics YOLO Segmentation". CVAT keeps the file names.
 - **Roboflow**: "YOLOv8/YOLO11 segmentation". Turn off resize and every other preprocessing and
   augmentation step first, so the polygons match the original frames. Roboflow renames files
-  (`<frame>_png.rf.<hash>.txt`); the import undoes that.
+  (`<frame>_png.rf.<hash>.txt`), and writes `+` and `--` as `-` (`tilt-+30` becomes `tilt-30`); the
+  import undoes both, and refuses a name that could be more than one frame. An export holds every
+  batch in the project, so finish every batch you have added before exporting.
 
 Then import the zip, or the folder it unzips to:
 
@@ -158,7 +160,7 @@ made are ignored too: splits come from `splits.csv` only. Each label is copied t
 
 The import is refused, changing nothing, if:
 
-- the export does not cover exactly the frames of one batch (it says how many are missing)
+- the export lacks any frame of a batch it holds (it says how many, for each batch)
 - a label matches no frame in `manifest.csv`, or a frame that was never packed into a batch
 - a polygon is malformed: an odd number of coordinates, fewer than 3 points, a value outside 0
   to 1, or a class other than 0
@@ -167,8 +169,9 @@ The import is refused, changing nothing, if:
 - the clips of one branch have different splits in `splits.csv`
 
 It prints how many frames came back with no branch (`<empty> of <labels> frames came back with no
-branch`): a large number usually means the batch was not finished. Importing a batch again
-replaces its labels and says how many. Each clip that now has labels and no row in `splits.csv`
+branch`): a large number usually means the batch was not finished. Importing a batch again,
+as every later export of a Roboflow project does, replaces its labels, hand-edited ones too, and
+says how many. Each clip that now has labels and no row in `splits.csv`
 is given a split, as described above: its branch's split, or `train` or `val` for a new branch.
 Clips already in `splits.csv`, such as `hold` clips, keep their split. Deleting a clip's row from
 `splits.csv` makes it new again, so the next import gives it a split again: to keep a clip held,
