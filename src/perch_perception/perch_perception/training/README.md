@@ -391,7 +391,7 @@ lower `onnx_opset` if it is older than 10.
 ## 7. Pack the run for the Jetson
 
 ```bash
-python -m perch_perception.training.pack_for_jetson 2026-12-01_416_01 2026-12-01_640_01
+python -m perch_perception.training.pack_for_jetson 2026-12-01_416_01 2026-12-01_640_01 2026-12-01_640_04
 ```
 
 Writes `jetson/<run>/` in the dataset folder, replacing an older one: the ONNX file, 30 `val`

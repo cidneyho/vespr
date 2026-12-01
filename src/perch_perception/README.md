@@ -24,6 +24,7 @@ perch_perception/
     clip_storage.py     upload, download and clean up clips on Google Drive (rclone)
     trim.py             keep only part of a clip, such as one stopped too late
   training/             from recorded clips to a trained branch segmentation model (see its README)
+  inference/            runs the exported model; its README has the steps to time it on the Jetson
 launch/
   perception.launch.py  starts perception_node
 resource/
