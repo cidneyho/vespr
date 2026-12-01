@@ -26,6 +26,7 @@ vespr_dataset/
   labels/<frame_id>.txt YOLO segmentation polygons; present only once labeled
   to_label/<batch>.zip  new, unlabeled frames packed for upload
   runs/<run_name>/      one folder per training run, with its run.json
+  jetson/<run_name>/    an exported run packed for the Jetson (step 7)
 ```
 
 Splits are by clip, never by frame. Clips of the same branch are near-copies too, so every clip of
@@ -383,7 +384,17 @@ TensorRT simplifies the graph itself when it builds the engine.
 
 The TensorRT engine is not built here. That is plan task T7.1, done on the Jetson from
 `best.onnx`, because an engine only runs on the TensorRT version and GPU it was built for. The
-opset must be one the Jetson's TensorRT accepts: TensorRT 10.x accepts opset 17. The Jetson's
-TensorRT version has not been checked yet (on 2026-10-22 the Jetson did not answer over SSH), so
-check it before T7.1 with `dpkg -l | grep -i tensorrt` on the Jetson, and lower `onnx_opset` if
-it is older than 10.
+opset must be one the Jetson's TensorRT accepts: TensorRT 10.x accepts opset 17, and JetPack 7.2
+lists TensorRT 10.16.2. Ours has not been checked yet, so check it first (see step 7), and
+lower `onnx_opset` if it is older than 10.
+
+## 7. Pack the run for the Jetson
+
+```bash
+python -m perch_perception.training.pack_for_jetson 2026-12-01_416_01 2026-12-01_640_01
+```
+
+Writes `jetson/<run>/` in the dataset folder, replacing an older one: the ONNX file, 30 `val`
+frames (`--frames`, never `hold` or `test`) and the mask the ONNX file gives for each. Building and
+timing the engine on the Jetson from that folder is described in
+[inference/README.md](../inference/README.md).

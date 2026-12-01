@@ -1,4 +1,4 @@
-"""The training modules must not pull heavy libraries onto the drone.
+"""The training and inference modules must not pull heavy libraries onto the drone.
 
 perch_perception is installed on the Jetson, which has no torch or ultralytics. If a training
 module imports one of them at the top of the file, importing it there fails, and the libraries
@@ -11,7 +11,7 @@ import sys
 
 import pytest
 
-# Each new training module is added here.
+# Each new training or inference module is added here.
 TRAINING_MODULES = [
     'perch_perception.training.dataset',
     'perch_perception.training.extract_frames',
@@ -20,9 +20,14 @@ TRAINING_MODULES = [
     'perch_perception.training.train',
     'perch_perception.training.evaluate',
     'perch_perception.training.export_model',
+    'perch_perception.training.pack_for_jetson',
+    'perch_perception.inference.yolo_seg',
+    'perch_perception.inference.runners',
+    'perch_perception.inference.build_engine',
+    'perch_perception.inference.time_engine',
 ]
 
-HEAVY_LIBRARIES = ['torch', 'ultralytics', 'onnx', 'onnxruntime', 'rclpy']
+HEAVY_LIBRARIES = ['torch', 'ultralytics', 'onnx', 'onnxruntime', 'tensorrt', 'rclpy']
 
 
 @pytest.mark.parametrize('module', TRAINING_MODULES)
