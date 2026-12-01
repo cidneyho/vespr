@@ -1,0 +1,24 @@
+<?xml version="1.0"?>
+<sdf version="1.9">
+  <!-- lab.glb is the Atlas (World Labs) mesh.glb as delivered: Y-up, in the Atlas frame.
+       The visual pose is the Atlas -> Gazebo transform that came with the scan,
+       p_gz = T @ [p_atlas, 1]:
+         0.884201 0.000000  0.467106 -4.485481
+         0.467106 0.000000 -0.884201  2.945940
+         0.000000 1.000000  0.000000  0.000000
+       = roll 90 deg, yaw 0.486 rad, offset (-4.485, 2.946, 0).
+       lab_collision.stl is already in the Gazebo frame: the same scan with everything
+       above 2.95 m and the artifacts inside the cage removed. -->
+  <model name="gix_lab_glb">
+    <static>true</static>
+    <link name="link">
+      <visual name="visual">
+        <pose>-4.485481 2.945940 0 1.5707963 0 0.4860151</pose>
+        <geometry><mesh><uri>model://gix_lab_glb/meshes/lab.glb</uri></mesh></geometry>
+      </visual>
+      <collision name="collision">
+        <geometry><mesh><uri>model://gix_lab_glb/meshes/lab_collision.stl</uri></mesh></geometry>
+      </collision>
+    </link>
+  </model>
+</sdf>
